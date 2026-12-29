@@ -8,6 +8,8 @@ if TYPE_CHECKING:  # pragma: no cover
     from psycopg import Connection, Cursor
     from psycopg2 import connection, cursor
 
+    from . import Postgresql
+
 from .. import psycopg
 from ..exceptions import PostgresConnectionException
 
@@ -38,6 +40,9 @@ class NamedConnection:
         self._kwargs_override = kwargs_override or {}
         self._lock = Lock()  # used to make sure that only one connection to postgres is established
         self._connection = None
+        # The drivers run one query at a time on a connection anyway. With this lock, no thread runs a query on
+        # the connection when `query()` closes it after an error.
+        self._query_lock = Lock()
 
     @property
     def _conn_kwargs(self) -> Dict[str, Any]:
@@ -53,11 +58,12 @@ class NamedConnection:
         :returns: ``psycopg`` or ``psycopg2`` connection object.
         """
         with self._lock:
-            if not self._connection or self._connection.closed != 0:
+            connection = self._connection  # another thread can reset `self._connection` at any moment
+            if not connection or connection.closed != 0:
                 logger.info("establishing a new patroni %s connection to postgres", self._name)
-                self._connection = psycopg.connect(**self._conn_kwargs)
-                self.server_version = getattr(self._connection, 'server_version', 0)
-        return self._connection
+                connection = self._connection = psycopg.connect(**self._conn_kwargs)
+                self.server_version = getattr(connection, 'server_version', 0)
+        return connection
 
     def query(self, sql: str, *params: Any) -> List[Tuple[Any, ...]]:
         """Execute a query with parameters and optionally returns a response.
@@ -72,20 +78,26 @@ class NamedConnection:
             :exc:`~patroni.exceptions.PostgresConnectionException`: if had issues while connecting to the database.
         """
         cursor = None
-        try:
-            with self.get().cursor() as cursor:
-                cursor.execute(sql.encode('utf-8'), params or None)
-                return cursor.fetchall() if cursor.rowcount and cursor.rowcount > 0 else []
-        except psycopg.Error as exc:
-            if cursor and cursor.connection.closed == 0:
-                # When connected via unix socket, psycopg2 can't recognize 'connection lost' and leaves
-                # `self._connection.closed == 0`, but the generic exception is raised. It doesn't make
-                # sense to continue with existing connection and we will close it, to avoid its reuse.
-                if type(exc) in (psycopg.DatabaseError, psycopg.OperationalError):
-                    self.close()
-                else:
-                    raise exc
-            raise PostgresConnectionException('connection problems') from exc
+        with self._query_lock:
+            try:
+                with self.get().cursor() as cursor:
+                    cursor.execute(sql.encode('utf-8'), params or None)
+                    return cursor.fetchall() if cursor.rowcount and cursor.rowcount > 0 else []
+            except psycopg.Error as exc:
+                if cursor and cursor.connection.closed == 0:
+                    # When connected via unix socket, psycopg2 can't recognize 'connection lost' and leaves
+                    # `self._connection.closed == 0`, but the generic exception is raised. It doesn't make
+                    # sense to continue with existing connection and we will close it, to avoid its reuse.
+                    if type(exc) in (psycopg.DatabaseError, psycopg.OperationalError):
+                        self.close()
+                    else:
+                        # An internal error can leave the session broken for good, for example when an extension
+                        # keeps a stale cache. Bootstrap disables logging in the session before it sends passwords,
+                        # therefore the session must not be replaced until bootstrap is finished.
+                        if (exc.diag.sqlstate or '').startswith('XX') and not self._pool.postgresql.bootstrapping:
+                            self.close()
+                        raise exc
+                raise PostgresConnectionException('connection problems') from exc
 
     def close(self, silent: bool = False) -> bool:
         """Close the psycopg connection to postgres.
@@ -95,12 +107,12 @@ class NamedConnection:
         :returns: ``True`` if ``psycopg`` connection was closed, ``False`` otherwise.``
         """
         ret = False
-        if self._connection and self._connection.closed == 0:
-            self._connection.close()
+        connection, self._connection = self._connection, None
+        if connection and connection.closed == 0:
+            connection.close()
             if not silent:
                 logger.info("closed patroni %s connection to postgres", self._name)
             ret = True
-        self._connection = None
         return ret
 
 
@@ -110,8 +122,12 @@ class ConnectionPool:
     The instance keeps named :class:`NamedConnection` objects and parameters that must be used for new connections.
     """
 
-    def __init__(self) -> None:
-        """Create an instance of :class:`ConnectionPool` class."""
+    def __init__(self, postgresql: 'Postgresql') -> None:
+        """Create an instance of :class:`ConnectionPool` class.
+
+        :param postgresql: reference to a :class:`Postgresql` object.
+        """
+        self.postgresql = postgresql
         self._lock = Lock()
         self._connections: Dict[str, NamedConnection] = {}
         self._conn_kwargs: Dict[str, Any] = {}

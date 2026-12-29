@@ -99,7 +99,7 @@ class Postgresql(ClusterSite):
         self.set_state(PostgresqlState.STOPPED)
 
         self._pending_restart_reason = CaseInsensitiveDict()
-        self.connection_pool = ConnectionPool()
+        self.connection_pool = ConnectionPool(self)
         self._connection = self.connection_pool.get('heartbeat')
         self.mpp_handler = mpp.get_handler_impl(self)
         self._bin_dir = config.get('bin_dir') or ''

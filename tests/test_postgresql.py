@@ -8,9 +8,10 @@ import subprocess
 import time
 import unittest
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from copy import deepcopy
 from pathlib import Path
-from threading import current_thread, Thread
+from threading import current_thread, Event, Thread
 from unittest import mock
 from unittest.mock import MagicMock, Mock, mock_open, patch, PropertyMock
 
@@ -752,6 +753,39 @@ class TestPostgresql(BaseTestPostgresql):
         self.p.query('select 1')
         self.assertRaises(PostgresConnectionException, self.p.query, 'RetryFailedError')
         self.assertRaises(psycopg.ProgrammingError, self.p.query, 'blabla')
+
+    def test_query_internal_error(self):
+        class InternalError(psycopg.DatabaseError):
+            diag = Mock(sqlstate='XX000')
+
+        def execute(cursor, sql, *args):
+            if sql == b'fatal':
+                cursor.connection.closed = 1
+            if sql != b'slow':
+                raise InternalError
+            started.set()
+            finish.wait(5)
+            cursor.rowcount, cursor.results = 1, [(cursor.connection is self.p.connection(),)]
+
+        started, finish = Event(), Event()
+        with patch.object(MockCursor, 'execute', execute), ThreadPoolExecutor(2) as pool:
+            broken = self.p.connection()
+            with patch.object(self.p, 'bootstrapping', True):
+                self.assertRaises(InternalError, self.p.query, 'select 1')
+            self.assertIs(self.p.connection(), broken)
+
+            # the connection is not replaced while a query of another thread runs on it
+            slow = pool.submit(self.p.query, 'slow', retry=False)
+            self.assertTrue(started.wait(5))
+            failed = pool.submit(self.p.query, 'select 1')
+            self.assertRaises(TimeoutError, failed.result, 0.1)
+            finish.set()
+            self.assertEqual(slow.result(5), [(True,)])
+            self.assertRaises(InternalError, failed.result, 5)
+            self.assertIsNot(self.p.connection(), broken)
+
+            # the server closed the connection after the error
+            self.assertRaises(PostgresConnectionException, self.p.query, 'fatal', retry=False)
 
     @patch.object(Postgresql, 'pg_isready', Mock(return_value=PgIsReadyStatus.REJECT))
     def test_is_primary(self):
